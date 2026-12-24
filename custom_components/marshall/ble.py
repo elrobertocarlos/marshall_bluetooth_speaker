@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from homeassistant.core import HomeAssistant
+
+
+# Seconds to wait for a single GATT operation
+GATT_TIMEOUT = 5.0
 
 
 class MarshallBleError(Exception):
@@ -41,6 +46,28 @@ class MarshallBleClient:
         self._client: BleakClient | None = None
         self._notifying: set[str] = set()
         self._services_loaded = False
+        self._disconnect_callbacks: list[Callable[[], None]] = []
+        self._expected_disconnect = False
+        self._established = False
+
+    def register_disconnect_callback(
+        self, callback: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Register a callback for unexpected disconnects. Returns unregister."""
+        self._disconnect_callbacks.append(callback)
+        return lambda: self._disconnect_callbacks.remove(callback)
+
+    def _on_disconnected(self, _client: BleakClient) -> None:
+        self._notifying.clear()
+        self._services_loaded = False
+        # Ignore drops during connection attempts; establish_connection retries
+        # those itself and callers handle the final failure.
+        if self._expected_disconnect or not self._established:
+            return
+        self._established = False
+        LOGGER.debug("%s: unexpectedly disconnected", self.name)
+        for callback in list(self._disconnect_callbacks):
+            callback()
 
     @property
     def is_connected(self) -> bool:
@@ -61,15 +88,18 @@ class MarshallBleClient:
             msg = "Device not found for address"
             raise MarshallBleError(msg)
 
+        self._expected_disconnect = False
         try:
             self._client = await establish_connection(
                 BleakClient,
                 device,
                 name=self.name,
+                disconnected_callback=self._on_disconnected,
                 max_attempts=3,
                 logger=LOGGER,
             )
-        except BleakError as exc:
+            self._established = True
+        except (BleakError, TimeoutError) as exc:
             msg = "Failed to connect"
             raise MarshallBleError(msg) from exc
 
@@ -77,6 +107,8 @@ class MarshallBleClient:
         """Disconnect from the BLE device."""
         if not self._client:
             return
+        self._expected_disconnect = True
+        self._established = False
         if self._client.is_connected:
             for uuid in list(self._notifying):
                 with contextlib.suppress(BleakError):
@@ -101,7 +133,9 @@ class MarshallBleClient:
         if not self._client:
             msg = "Client unavailable"
             raise MarshallBleError(msg)
-        await self._client.start_notify(uuid, notify)
+        await asyncio.wait_for(
+            self._client.start_notify(uuid, notify), timeout=GATT_TIMEOUT
+        )
 
     async def async_start_notify(
         self,
@@ -126,13 +160,13 @@ class MarshallBleClient:
             self._services_loaded = False
             try:
                 await self._start_notify_with_characteristic(uuid, _notify)
-            except BleakError as exc:
+            except (BleakError, TimeoutError) as exc:
                 msg = "Failed to start notification"
                 raise MarshallBleError(msg) from exc
             except MarshallBleError as exc:
                 LOGGER.debug("Notify unavailable for %s: %s", uuid, exc)
                 raise
-        except BleakError as exc:
+        except (BleakError, TimeoutError) as exc:
             LOGGER.debug("Notify error for %s: %s", uuid, exc)
             msg = "Failed to start notification"
             raise MarshallBleError(msg) from exc
@@ -145,15 +179,24 @@ class MarshallBleClient:
             msg = "Client unavailable"
             raise MarshallBleError(msg)
         try:
-            return bytes(await self._client.read_gatt_char(uuid))
+            return bytes(
+                await asyncio.wait_for(
+                    self._client.read_gatt_char(uuid), timeout=GATT_TIMEOUT
+                )
+            )
         except BleakCharacteristicNotFoundError:
             self._services_loaded = False
             try:
-                return bytes(await self._client.read_gatt_char(uuid))
-            except BleakError as exc:
+                return bytes(
+                    await asyncio.wait_for(
+                        self._client.read_gatt_char(uuid), timeout=GATT_TIMEOUT
+                    )
+                )
+            except (BleakError, TimeoutError) as exc:
                 msg = "Failed to read characteristic"
                 raise MarshallBleError(msg) from exc
-        except BleakError as exc:
+        except (BleakError, TimeoutError) as exc:
+            LOGGER.debug("Read error for %s: %s", uuid, exc)
             msg = "Failed to read characteristic"
             raise MarshallBleError(msg) from exc
 
@@ -166,15 +209,21 @@ class MarshallBleClient:
             msg = "Client unavailable"
             raise MarshallBleError(msg)
         try:
-            await self._client.write_gatt_char(uuid, data, response=response)
+            await asyncio.wait_for(
+                self._client.write_gatt_char(uuid, data, response=response),
+                timeout=GATT_TIMEOUT,
+            )
         except BleakCharacteristicNotFoundError:
             self._services_loaded = False
             try:
-                await self._client.write_gatt_char(uuid, data, response=response)
-            except BleakError as exc:
+                await asyncio.wait_for(
+                    self._client.write_gatt_char(uuid, data, response=response),
+                    timeout=GATT_TIMEOUT,
+                )
+            except (BleakError, TimeoutError) as exc:
                 msg = "Failed to write characteristic"
                 raise MarshallBleError(msg) from exc
-        except BleakError as exc:
+        except (BleakError, TimeoutError) as exc:
             msg = "Failed to write characteristic"
             raise MarshallBleError(msg) from exc
 

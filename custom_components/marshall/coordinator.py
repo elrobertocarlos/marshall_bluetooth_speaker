@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ble import BleClient, MarshallBleError
@@ -40,9 +41,13 @@ from .const import (
 from .data import MarshallState
 
 MIN_DEVICE_NAME_DATA_LENGTH = 2
+RECONNECT_DELAY_SECONDS = 5
 EQ_BAND_MAX_VALUE = 10
 
 if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Callable
+
     from .data import MarshallConfigEntry
 
 
@@ -58,6 +63,30 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         self.state = MarshallState()
         self._static_loaded = False
         self._notify_started = False
+        self._unsub_disconnect: Callable[[], None] | None = None
+        self._reconnect_handle: asyncio.TimerHandle | None = None
+
+    @callback
+    def _handle_unexpected_disconnect(self) -> None:
+        """Re-subscribe and refresh soon after the speaker drops the link."""
+        self._notify_started = False
+        self.async_update_listeners()
+        if self._reconnect_handle:
+            self._reconnect_handle.cancel()
+        self._reconnect_handle = self.hass.loop.call_later(
+            RECONNECT_DELAY_SECONDS,
+            lambda: self.hass.async_create_task(self.async_request_refresh()),
+        )
+
+    @callback
+    def async_shutdown_reconnect(self) -> None:
+        """Cancel reconnect handling (on unload)."""
+        if self._reconnect_handle:
+            self._reconnect_handle.cancel()
+            self._reconnect_handle = None
+        if self._unsub_disconnect:
+            self._unsub_disconnect()
+            self._unsub_disconnect = None
 
     @property
     def client(self) -> BleClient:
@@ -66,6 +95,10 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
 
     async def _async_update_data(self) -> MarshallState:
         """Refresh state via BLE reads and notifications."""
+        if self._unsub_disconnect is None:
+            self._unsub_disconnect = self.client.register_disconnect_callback(
+                self._handle_unexpected_disconnect
+            )
         try:
             await self.client.async_connect()
             await self._ensure_notifications()
