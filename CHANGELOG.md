@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Support for Generation III speakers (Acton III, Stanmore III, Woburn III), including Bluetooth discovery
+- Night mode switch and placement compensation select for Generation III speakers that have them
+
+### Changed
+- EQ entities are only created for bands the speaker has
+
+### Fixed
+- Notifications stopped after an unexpected disconnect until Home Assistant was restarted
+- A stalled Bluetooth read or write could block updates; each one now times out after 5 seconds
+
 ## [0.2.1] - 2026-02-24
 
 ### Changed
