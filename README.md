@@ -10,10 +10,11 @@ A Home Assistant integration for controlling Marshall Bluetooth speakers over BL
 - 🎵 **Audio Source Selection**: Switch between Bluetooth, Aux, and RCA inputs (model-dependent)
 - �️ **5-Band Equaliser**: Individual control for Bass, Low-Mid, Mid, High-Mid, and Treble (0-10 range, 5 is neutral)
 - 🔔 **Interaction Sounds**: Toggle device interaction sounds on/off
+- 🌙 **Night Mode and Placement Compensation**: Available on Generation III speakers that have them
 - 📊 **Media Metadata**: Display track title, artist, and album information
 - 🔌 **Connection Status**: Track device connectivity
 - 🏷️ **Device Information**: Model, serial number, firmware, and hardware details
-- 🎯 **Multi-Model Support**: Acton II, Stanmore II, and extensible for additional models
+- 🎯 **Multi-Model Support**: Acton II/III, Stanmore II/III, Woburn III, and extensible for additional models
 
 ## Supported Devices
 
@@ -21,6 +22,11 @@ A Home Assistant integration for controlling Marshall Bluetooth speakers over BL
 |-------|----------|
 | **Acton II** | Volume, LED Brightness, Audio Source (Bluetooth/Aux), 5-Band EQ, Interaction Sounds, Media Controls, Media Info |
 | **Stanmore II** | Volume, LED Brightness, Audio Source (Bluetooth/Aux/RCA), 5-Band EQ, Interaction Sounds, Media Controls, Media Info |
+| **Acton III** | Volume, Audio Source (Bluetooth/Aux), EQ (Bass/Treble), Night Mode, Placement Compensation, Media Controls, Media Info |
+| **Stanmore III** | Volume, Audio Source (Bluetooth/Aux/RCA), EQ, Media Controls, Media Info |
+| **Woburn III** | Volume, Audio Source (Bluetooth/Aux/RCA), EQ, Media Controls, Media Info |
+
+Generation III speakers use a different Bluetooth protocol. The integration detects it when it connects and only creates EQ bands, Night Mode and Placement Compensation if the speaker reports them. LED brightness and interaction sounds are not available on Generation III.
 
 ## Installation
 
@@ -62,18 +68,23 @@ If auto-discovery doesn't work:
 - **Play/Pause/Next/Previous**: Full playback control
 - **Media Title**: Shows current track - artist (album)
 - **Source Selection**: Switch between available audio inputs
-- **Volume**: Adjustable via slider (0-32)
+- **Volume**: Adjustable via slider (0-32, or the maximum reported by Generation III speakers)
 
 ### Numbers
-- **LED Brightness**: Adjustable LED brightness (0-35)
+- **LED Brightness**: Adjustable LED brightness (0-35, Generation II only)
 - **EQ Bass**: Bass equaliser band (0-10, where 5 is neutral)
 - **EQ Low-Mid**: Low-mid equaliser band (0-10, where 5 is neutral)
 - **EQ Mid**: Mid equaliser band (0-10, where 5 is neutral)
 - **EQ High-Mid**: High-mid equaliser band (0-10, where 5 is neutral)
 - **EQ Treble**: Treble equaliser band (0-10, where 5 is neutral)
 
+### Selects
+- **Source**: Switch between available audio inputs
+- **Placement Compensation**: Adjust the sound for where the speaker stands (Generation III only)
+
 ### Switches
-- **Interaction Sounds**: Enable/disable speaker interaction sounds (button press and notification sounds)
+- **Interaction Sounds**: Enable/disable speaker interaction sounds (button press and notification sounds, Generation II only)
+- **Night Mode**: Enable/disable night mode (Generation III only)
 
 ### Sensors (Diagnostic Category)
 - **Device Name**: Speaker name from device

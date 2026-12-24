@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ble import BleClient, MarshallBleError
@@ -15,6 +16,16 @@ from .const import (
     CHAR_CONTROL,
     CHAR_DEVICE_NAME,
     CHAR_EQ,
+    CHAR_FCCD_AUDIO_CONTROL,
+    CHAR_FCCD_EQ,
+    CHAR_FCCD_NIGHT_MODE,
+    CHAR_FCCD_NOW_PLAYING,
+    CHAR_FCCD_PAIRING,
+    CHAR_FCCD_RENAME,
+    CHAR_FCCD_ROOM_PLACEMENT,
+    CHAR_FCCD_SOURCE,
+    CHAR_FCCD_VOLUME,
+    CHAR_FCCD_VOLUME_LIMIT,
     CHAR_FIRMWARE_REV,
     CHAR_HARDWARE_REV,
     CHAR_LED_BRIGHTNESS,
@@ -25,24 +36,42 @@ from .const import (
     CHAR_VOLUME,
     DEVICE_NAME_MAX_LENGTH,
     EQ_BAND_COUNT,
+    FCCD_AUDIO_SOURCE_COMMANDS,
+    FCCD_AUDIO_SOURCE_MAPPING,
+    FCCD_FEATURE_CHARACTERISTICS,
+    FCCD_SOURCE_SCHEME2_INDEX,
+    FCCD_SOURCE_SCHEME2_MARKER,
+    FCCD_SOURCE_SCHEME2_MIN_LENGTH,
+    FCCD_VOLUME_MAX_DEFAULT,
     LED_BRIGHTNESS_OFFSET,
     LOGGER,
     MEDIA_INFO_ENTRY_MARKER_TERMINATOR,
     MEDIA_INFO_HEADER_SIZE,
     MEDIA_INFO_MAX_STRING_LENGTH,
     MEDIA_INFO_MIN_PARTS_FOR_FULL_FORMAT,
+    MEDIA_NOT_PROVIDED,
     NOTIFY_CHARACTERISTICS,
     PLAY_STATUS_MAPPING,
+    ROOM_PLACEMENT_OPTIONS,
     STATUS_INDEX_INTERACTION_SOUND,
     STATUS_INDEX_PLAY_STATUS,
     STATUS_INDEX_SOURCE,
+    VOLUME_MAX,
 )
 from .data import MarshallState
+from .model_config import get_model_features
 
 MIN_DEVICE_NAME_DATA_LENGTH = 2
+RECONNECT_DELAY_SECONDS = 5
+MAX_SANE_VOLUME_STEPS = 100
 EQ_BAND_MAX_VALUE = 10
+# FCCD devices report 0xFF for EQ bands they do not have
+EQ_BAND_UNUSED = 0xFF
 
 if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Callable
+
     from .data import MarshallConfigEntry
 
 
@@ -58,16 +87,88 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         self.state = MarshallState()
         self._static_loaded = False
         self._notify_started = False
+        # True for Gen III (FCCD protocol), False for Gen II (FE8F)
+        self._is_fccd = False
+        self._fccd_features: set[str] = set()
+        self._unsub_disconnect: Callable[[], None] | None = None
+        self._reconnect_handle: asyncio.TimerHandle | None = None
+
+    def supports(self, feature: str) -> bool:
+        """Return whether the connected speaker supports a feature."""
+        if self._is_fccd:
+            return feature in self._fccd_features
+        return bool(get_model_features(self.state.model).get(feature))
+
+    @property
+    def source_options(self) -> list[str]:
+        """Return the audio sources selectable on this model."""
+        model_features = get_model_features(self.state.model)
+        options = []
+        if model_features.get("bluetooth"):
+            options.append("Bluetooth")
+        if model_features.get("aux_input"):
+            options.append("Aux")
+        if model_features.get("rca_input"):
+            options.append("RCA")
+        return options
+
+    @callback
+    def _handle_unexpected_disconnect(self) -> None:
+        """Re-subscribe and refresh soon after the speaker drops the link."""
+        self._notify_started = False
+        self.async_update_listeners()
+        if self._reconnect_handle:
+            self._reconnect_handle.cancel()
+        self._reconnect_handle = self.hass.loop.call_later(
+            RECONNECT_DELAY_SECONDS,
+            lambda: self.hass.async_create_task(self.async_request_refresh()),
+        )
+
+    @callback
+    def async_shutdown_reconnect(self) -> None:
+        """Cancel reconnect handling (on unload)."""
+        if self._reconnect_handle:
+            self._reconnect_handle.cancel()
+            self._reconnect_handle = None
+        if self._unsub_disconnect:
+            self._unsub_disconnect()
+            self._unsub_disconnect = None
 
     @property
     def client(self) -> BleClient:
         """Return the BLE client instance."""
         return self.config_entry.runtime_data.client
 
+    def _char(self, fe8f_uuid: str, fccd_uuid: str | None = None) -> str:
+        """Return the correct characteristic UUID for the detected protocol."""
+        if self._is_fccd and fccd_uuid is not None:
+            return fccd_uuid
+        return fe8f_uuid
+
+    @property
+    def _notify_chars(self) -> set[str]:
+        """Return characteristic UUIDs to subscribe to based on protocol."""
+        if self._is_fccd:
+            chars = {
+                CHAR_FCCD_VOLUME,
+                CHAR_FCCD_AUDIO_CONTROL,
+                CHAR_FCCD_NOW_PLAYING,
+                CHAR_FCCD_EQ,
+                CHAR_FCCD_SOURCE,
+            }
+            chars.update(FCCD_FEATURE_CHARACTERISTICS[f] for f in self._fccd_features)
+            return chars
+        return NOTIFY_CHARACTERISTICS
+
     async def _async_update_data(self) -> MarshallState:
         """Refresh state via BLE reads and notifications."""
+        if self._unsub_disconnect is None:
+            self._unsub_disconnect = self.client.register_disconnect_callback(
+                self._handle_unexpected_disconnect
+            )
         try:
             await self.client.async_connect()
+            await self._detect_protocol()
             await self._ensure_notifications()
             await self._refresh_dynamic_state()
             if not self._static_loaded:
@@ -79,10 +180,29 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
 
         return self.state
 
+    async def _detect_protocol(self) -> None:
+        """Detect whether device uses FCCD (Gen III) or FE8F (Gen II) protocol."""
+        if self._notify_started:
+            return
+        self._is_fccd = False
+        if self.client.has_characteristic(CHAR_FCCD_VOLUME):
+            self._is_fccd = True
+            self._fccd_features = {
+                feature
+                for feature, uuid in FCCD_FEATURE_CHARACTERISTICS.items()
+                if self.client.has_characteristic(uuid)
+            }
+            LOGGER.debug(
+                "Detected FCCD protocol (Gen III+), features: %s",
+                sorted(self._fccd_features),
+            )
+        else:
+            LOGGER.debug("Using FE8F protocol (Gen II)")
+
     async def _ensure_notifications(self) -> None:
         if self._notify_started:
             return
-        for uuid in NOTIFY_CHARACTERISTICS:
+        for uuid in self._notify_chars:
             try:
                 await self.client.async_start_notify(uuid, self._handle_notify)
             except MarshallBleError as exception:
@@ -90,23 +210,39 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         self._notify_started = True
 
     async def _refresh_dynamic_state(self) -> None:
-        volume = await self._safe_read(CHAR_VOLUME)
+        # Volume
+        vol_uuid = self._char(CHAR_VOLUME, CHAR_FCCD_VOLUME)
+        volume = await self._safe_read(vol_uuid)
         if volume:
             self.state.volume_step = volume[0]
 
-        battery = await self._safe_read(CHAR_BATTERY_LEVEL)
-        if battery:
-            self.state.battery_level = battery[0]
+        # Battery (only on FE8F devices)
+        if not self._is_fccd:
+            battery = await self._safe_read(CHAR_BATTERY_LEVEL)
+            if battery:
+                self.state.battery_level = battery[0]
 
-        # Read control status for source and play state
-        control = await self._safe_read(CHAR_CONTROL)
-        if control and len(control) > STATUS_INDEX_INTERACTION_SOUND:
-            self.state.source = AUDIO_SOURCE_MAPPING.get(control[STATUS_INDEX_SOURCE])
-            status = PLAY_STATUS_MAPPING.get(control[STATUS_INDEX_PLAY_STATUS])
-            self.state.is_playing = status == "playing" if status else None
-            self.state.interaction_sounds = bool(
-                control[STATUS_INDEX_INTERACTION_SOUND]
-            )
+        # Control / Audio status
+        ctrl_uuid = self._char(CHAR_CONTROL, CHAR_FCCD_AUDIO_CONTROL)
+        control = await self._safe_read(ctrl_uuid)
+        if self._is_fccd:
+            # FCCD: audio control byte represents play/pause state directly
+            if control and len(control) >= 1:
+                self.state.is_playing = control[0] == 0x01
+            # Source
+            src_uuid = self._char(CHAR_CONTROL, CHAR_FCCD_SOURCE)
+            src_data = await self._safe_read(src_uuid)
+            source = self._decode_fccd_source(src_data)
+            if source is not None:
+                self.state.source = source
+            for feature in self._fccd_features:
+                uuid = FCCD_FEATURE_CHARACTERISTICS[feature]
+                self._apply_fccd_setting(uuid, await self._safe_read(uuid))
+            now_playing = await self._safe_read(CHAR_FCCD_NOW_PLAYING)
+            if now_playing:
+                self._apply_media_info(now_playing)
+        else:
+            self._apply_control_status(control)
 
     async def _refresh_static_state(self) -> None:
         self.state.device_name = self._decode_device_name(
@@ -114,48 +250,126 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         )
         self.state.model = self._decode_str(await self._safe_read(CHAR_MODEL_NUMBER))
         self.state.serial = self._decode_str(await self._safe_read(CHAR_SERIAL_NUMBER))
-        self.state.firmware = self._decode_str(await self._safe_read(CHAR_FIRMWARE_REV))
+        self.state.firmware = self._decode_str(await self._safe_read_firmware())
         self.state.hardware = self._decode_str(await self._safe_read(CHAR_HARDWARE_REV))
 
-        # Read LED brightness
-        led_data = await self._safe_read(CHAR_LED_BRIGHTNESS)
-        if led_data:
-            self.state.led_brightness = led_data[0] - LED_BRIGHTNESS_OFFSET
+        # Volume range: FCCD devices expose their max step (Acton III: 31)
+        if self._is_fccd:
+            limit = await self._safe_read(CHAR_FCCD_VOLUME_LIMIT)
+            if limit and 0 < limit[0] <= MAX_SANE_VOLUME_STEPS:
+                self.state.volume_max = limit[0]
+            else:
+                self.state.volume_max = FCCD_VOLUME_MAX_DEFAULT
+        else:
+            self.state.volume_max = VOLUME_MAX
 
-        # Read EQ bands
-        eq_data = await self._safe_read(CHAR_EQ)
+        # LED brightness (FE8F only)
+        if not self._is_fccd:
+            led_data = await self._safe_read(CHAR_LED_BRIGHTNESS)
+            if led_data:
+                self.state.led_brightness = led_data[0] - LED_BRIGHTNESS_OFFSET
+
+        # EQ bands
+        eq_uuid = self._char(CHAR_EQ, CHAR_FCCD_EQ)
+        eq_data = await self._safe_read(eq_uuid)
         if eq_data and len(eq_data) >= EQ_BAND_COUNT:
-            self.state.eq_bands = list(eq_data[:EQ_BAND_COUNT])
+            self.state.eq_bands = self._decode_eq_bands(eq_data)
+
+    async def _safe_read_firmware(self) -> bytes:
+        """Read firmware revision, handling duplicate UUIDs on FCCD devices."""
+        try:
+            return await self.client.async_read(CHAR_FIRMWARE_REV)
+        except MarshallBleError:
+            pass
+        # On FCCD devices, firmware UUID (2A26) appears in both Device Info
+        # and Google Fast Pair services. Read from Device Info service directly.
+        try:
+            return await self.client.async_read_from_service(
+                "0000180a-0000-1000-8000-00805f9b34fb",
+                CHAR_FIRMWARE_REV,
+            )
+        except MarshallBleError:
+            return b""
 
     def _handle_notify(self, uuid: str, data: bytes) -> None:
-        if uuid == CHAR_VOLUME and data:
+        vol_uuid = self._char(CHAR_VOLUME, CHAR_FCCD_VOLUME)
+        ctrl_uuid = self._char(CHAR_CONTROL, CHAR_FCCD_AUDIO_CONTROL)
+        eq_uuid = self._char(CHAR_EQ, CHAR_FCCD_EQ)
+        media_uuid = self._char(CHAR_MEDIA_INFO, CHAR_FCCD_NOW_PLAYING)
+        src_uuid = self._char(CHAR_CONTROL, CHAR_FCCD_SOURCE)
+
+        if uuid == vol_uuid and data:
             self.state.volume_step = data[0]
-        elif uuid == CHAR_CONTROL:
-            self.state.control_raw = data
-            # Decode control status for source and play state
-            if data and len(data) > STATUS_INDEX_INTERACTION_SOUND:
-                self.state.source = AUDIO_SOURCE_MAPPING.get(data[STATUS_INDEX_SOURCE])
-                status = PLAY_STATUS_MAPPING.get(data[STATUS_INDEX_PLAY_STATUS])
-                self.state.is_playing = status == "playing" if status else None
-                self.state.interaction_sounds = bool(
-                    data[STATUS_INDEX_INTERACTION_SOUND]
-                )
-        elif uuid == CHAR_MEDIA_INFO:
-            # Ignore terminator pattern to keep the latest media info
-            if not (
-                data == b"\x00\x00\x00\xff\x00\x00\x00\x00"
-                or data.startswith(b"\x00\x00\x00\xff")
-            ):
-                self.state.media_info = self._decode_media_info(data)
-        elif uuid == CHAR_EQ:
-            # EQ data: 5 bytes, one for each band (0-10, where 5 is neutral)
+        elif uuid == ctrl_uuid:
+            if self._is_fccd:
+                if data and len(data) >= 1:
+                    self.state.is_playing = data[0] == 0x01
+            else:
+                self.state.control_raw = data
+                self._apply_control_status(data)
+        elif uuid == media_uuid:
+            self._apply_media_info(data)
+        elif self._is_fccd and uuid in (CHAR_FCCD_NIGHT_MODE, CHAR_FCCD_ROOM_PLACEMENT):
+            self._apply_fccd_setting(uuid, data)
+        elif uuid == src_uuid and self._is_fccd:
+            source = self._decode_fccd_source(data)
+            if source is not None:
+                self.state.source = source
+        elif uuid == eq_uuid:
             if data and len(data) >= EQ_BAND_COUNT:
-                bands = list(data[:EQ_BAND_COUNT])
-                self.state.eq_bands = bands
+                self.state.eq_bands = self._decode_eq_bands(data)
         else:
             self.state.unknown_notify[uuid] = data
 
         self.async_set_updated_data(self.state)
+
+    def _apply_control_status(self, data: bytes) -> None:
+        """Apply source, play state and interaction sounds from FE8F status."""
+        if len(data) <= STATUS_INDEX_INTERACTION_SOUND:
+            return
+        self.state.source = AUDIO_SOURCE_MAPPING.get(data[STATUS_INDEX_SOURCE])
+        status = PLAY_STATUS_MAPPING.get(data[STATUS_INDEX_PLAY_STATUS])
+        self.state.is_playing = status == "playing" if status else None
+        self.state.interaction_sounds = bool(data[STATUS_INDEX_INTERACTION_SOUND])
+
+    def _apply_fccd_setting(self, uuid: str, data: bytes) -> None:
+        """Apply a night mode / room placement value."""
+        if not data:
+            return
+        if uuid == CHAR_FCCD_NIGHT_MODE:
+            self.state.night_mode = data[0] == 0x01
+        elif data[0] in ROOM_PLACEMENT_OPTIONS:
+            self.state.room_placement = data[0]
+
+    @staticmethod
+    def _decode_eq_bands(data: bytes) -> list[int | None]:
+        """Decode EQ bands; 0xFF marks a band the device does not have."""
+        return [
+            None if b == EQ_BAND_UNUSED else min(b, EQ_BAND_MAX_VALUE)
+            for b in data[:EQ_BAND_COUNT]
+        ]
+
+    def _apply_media_info(self, data: bytes) -> None:
+        """Update media info, ignoring the terminator to keep the latest."""
+        # Gen III may wrap the payload in "[" and "]"
+        if data.startswith(b"["):
+            data = data[1:].removesuffix(b"]")
+        # Ignore terminator pattern to keep the latest media info
+        if data.startswith(b"\x00\x00\x00\xff"):
+            return
+        self.state.media_info = self._decode_media_info(data)
+
+    @staticmethod
+    def _decode_fccd_source(data: bytes) -> str | None:
+        """Decode an FCCD audio source payload (single byte or scheme 2)."""
+        if not data:
+            return None
+        value = data[0]
+        if value == FCCD_SOURCE_SCHEME2_MARKER:
+            if len(data) < FCCD_SOURCE_SCHEME2_MIN_LENGTH:
+                return None
+            value = data[FCCD_SOURCE_SCHEME2_INDEX]
+        return FCCD_AUDIO_SOURCE_MAPPING.get(value, f"0x{value:02X}")
 
     async def _safe_read(self, uuid: str) -> bytes:
         try:
@@ -165,7 +379,10 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
             return b""
 
     async def async_set_led_brightness(self, brightness: int) -> None:
-        """Set LED brightness (0-35)."""
+        """Set LED brightness (0-35). FE8F only."""
+        if self._is_fccd:
+            LOGGER.debug("LED brightness not supported on FCCD devices")
+            return
         raw_value = brightness + LED_BRIGHTNESS_OFFSET
         try:
             await self.client.async_write(
@@ -178,6 +395,21 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
 
     async def async_set_audio_source(self, source: str) -> None:
         """Set audio source (Bluetooth, Aux, or RCA)."""
+        if self._is_fccd:
+            if source not in FCCD_AUDIO_SOURCE_COMMANDS:
+                LOGGER.warning("Invalid audio source for FCCD device: %s", source)
+                return
+            command = FCCD_AUDIO_SOURCE_COMMANDS[source]
+            try:
+                await self.client.async_write(
+                    CHAR_FCCD_SOURCE, bytes([command]), response=True
+                )
+                self.state.source = source
+                self.async_set_updated_data(self.state)
+            except MarshallBleError as exception:
+                LOGGER.debug("Failed to set audio source: %s", exception)
+            return
+
         if source not in AUDIO_SOURCE_COMMANDS:
             LOGGER.warning("Invalid audio source: %s", source)
             return
@@ -189,8 +421,50 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         except MarshallBleError as exception:
             LOGGER.debug("Failed to set audio source: %s", exception)
 
+    async def async_set_volume_step(self, step: int) -> None:
+        """Set the raw volume step (0..volume_max)."""
+        step = max(0, min(self.state.volume_max, step))
+        uuid = self._char(CHAR_VOLUME, CHAR_FCCD_VOLUME)
+        try:
+            await self.client.async_write(uuid, bytes([step]), response=True)
+        except MarshallBleError as exception:
+            LOGGER.debug("Failed to set volume: %s", exception)
+            return
+        self.state.volume_step = step
+        self.async_set_updated_data(self.state)
+
+    async def async_set_night_mode(self, *, enabled: bool) -> None:
+        """Enable or disable night mode (FCCD)."""
+        try:
+            await self.client.async_write(
+                CHAR_FCCD_NIGHT_MODE, bytes([0x01 if enabled else 0x00]), response=True
+            )
+        except MarshallBleError as exception:
+            LOGGER.error("Failed to set night mode: %s", exception)
+            return
+        self.state.night_mode = enabled
+        self.async_set_updated_data(self.state)
+
+    async def async_set_room_placement(self, value: int) -> None:
+        """Set placement compensation (FCCD)."""
+        if value not in ROOM_PLACEMENT_OPTIONS:
+            LOGGER.warning("Invalid room placement: %s", value)
+            return
+        try:
+            await self.client.async_write(
+                CHAR_FCCD_ROOM_PLACEMENT, bytes([value]), response=True
+            )
+        except MarshallBleError as exception:
+            LOGGER.error("Failed to set room placement: %s", exception)
+            return
+        self.state.room_placement = value
+        self.async_set_updated_data(self.state)
+
     async def async_set_interaction_sounds(self, *, enabled: bool) -> None:
-        """Enable or disable interaction sounds."""
+        """Enable or disable interaction sounds. FE8F only."""
+        if self._is_fccd:
+            LOGGER.debug("Interaction sounds not supported on FCCD devices")
+            return
         try:
             command = 0x01 if enabled else 0x00
             await self.client.async_write(CHAR_CONTROL, bytes([command]), response=True)
@@ -202,8 +476,9 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
 
     async def async_enter_pairing_mode(self) -> None:
         """Request the speaker to enter Bluetooth pairing mode."""
+        pairing_uuid = self._char(CHAR_PAIRING, CHAR_FCCD_PAIRING)
         try:
-            await self.client.async_write(CHAR_PAIRING, bytes([0x01]), response=True)
+            await self.client.async_write(pairing_uuid, bytes([0x01]), response=True)
             LOGGER.info("Requested speaker to enter pairing mode")
         except MarshallBleError as exception:
             LOGGER.error("Failed to enter pairing mode: %s", exception)
@@ -218,6 +493,22 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         # Encode the name as UTF-8
         name_bytes = name.encode("utf-8")
         name_length = len(name_bytes)
+
+        if self._is_fccd:
+            # FCCD rename takes the raw UTF-8 name (Marshall app RENAME wrapper)
+            try:
+                await self.client.async_write(
+                    CHAR_FCCD_RENAME,
+                    name_bytes[:DEVICE_NAME_MAX_LENGTH],
+                    response=True,
+                )
+            except MarshallBleError as exception:
+                LOGGER.error("Failed to set device name: %s", exception)
+                raise
+            self.state.device_name = name
+            self.async_set_updated_data(self.state)
+            LOGGER.info("Set device name to: %s", name)
+            return
 
         if name_length > DEVICE_NAME_MAX_LENGTH:
             LOGGER.warning(
@@ -247,8 +538,19 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
             LOGGER.error("Failed to set device name: %s", exception)
             raise
 
+    async def async_set_equaliser_band(self, index: int, value: int) -> None:
+        """Set a single EQ band, keeping the others unchanged."""
+        bands = [5 if b is None else b for b in self.state.eq_bands]
+        bands[index] = value
+        await self.async_set_equaliser_profile(bands)
+
     async def async_set_equaliser_profile(self, bands: list[int]) -> None:
-        """Set the equaliser profile with 5 bands (0-10, where 5 is neutral)."""
+        """
+        Set the equaliser profile with 5 bands (0-10, where 5 is neutral).
+
+        Bands the device does not have (reported as 0xFF) are written back as
+        0xFF regardless of the requested value.
+        """
         if not bands or len(bands) != EQ_BAND_COUNT:
             LOGGER.warning(
                 "Invalid EQ bands (expected %d values, got %d)",
@@ -270,12 +572,18 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
                 return
             validated_bands.append(value)
 
-        # Format: 5 bytes, one for each band (0-10)
-        data = bytes(validated_bands)
+        # Format: 5 bytes, one for each band (0-10, or 0xFF if not present)
+        current = self.state.eq_bands
+        new_bands: list[int | None] = [
+            None if i < len(current) and current[i] is None else value
+            for i, value in enumerate(validated_bands)
+        ]
+        data = bytes(EQ_BAND_UNUSED if b is None else b for b in new_bands)
+        eq_uuid = self._char(CHAR_EQ, CHAR_FCCD_EQ)
 
         try:
-            await self.client.async_write(CHAR_EQ, data, response=True)
-            self.state.eq_bands = validated_bands
+            await self.client.async_write(eq_uuid, data, response=True)
+            self.state.eq_bands = new_bands
             self.async_set_updated_data(self.state)
             LOGGER.info("Set EQ bands to: %s", validated_bands)
         except MarshallBleError as exception:
@@ -372,11 +680,12 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         except (IndexError, ValueError, OverflowError):
             pass
 
-        # If we extracted parts, return them formatted
-        if len(parts) >= MEDIA_INFO_MIN_PARTS_FOR_FULL_FORMAT:
-            return f"{parts[0]} - {parts[1]} ({parts[2]})"  # Title - Artist (Album)
+        # If we extracted parts, return them formatted without placeholders
+        known = [part for part in parts if part.lower() not in MEDIA_NOT_PROVIDED]
+        if len(known) >= MEDIA_INFO_MIN_PARTS_FOR_FULL_FORMAT:
+            return f"{known[0]} - {known[1]} ({known[2]})"  # Title - Artist (Album)
         if parts:
-            return " - ".join(parts)
+            return " - ".join(known) or None
 
         # Fallback to hex representation only if we have actual data
         if data and data != b"\x00" * len(data):
