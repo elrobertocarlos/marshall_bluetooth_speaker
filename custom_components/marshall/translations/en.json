@@ -17,7 +17,7 @@
         },
         "abort": {
             "already_configured": "This entry is already configured.",
-            "not_supported": "Device does not advertise the expected FE8F service."
+            "not_supported": "This device is not a supported Marshall speaker."
         }
     },
     "entity": {

@@ -69,6 +69,10 @@ class MarshallBleClient:
         for callback in list(self._disconnect_callbacks):
             callback()
 
+    def has_characteristic(self, uuid: str) -> bool:
+        """Return whether the connected device exposes a characteristic."""
+        return self._has_characteristic(uuid)
+
     @property
     def is_connected(self) -> bool:
         """Return whether the BLE client is connected."""
@@ -199,6 +203,30 @@ class MarshallBleClient:
             LOGGER.debug("Read error for %s: %s", uuid, exc)
             msg = "Failed to read characteristic"
             raise MarshallBleError(msg) from exc
+
+    async def async_read_from_service(self, service_uuid: str, char_uuid: str) -> bytes:
+        """Read a characteristic from a specific service (avoids duplicate UUIDs)."""
+        await self.async_connect()
+        if not self._client or self._client.services is None:
+            msg = "Client unavailable or services not discovered"
+            raise MarshallBleError(msg)
+        char_uuid_lower = char_uuid.lower()
+        for service in self._client.services:
+            if service.uuid.lower() == service_uuid.lower():
+                for char in service.characteristics:
+                    if char.uuid.lower() == char_uuid_lower:
+                        try:
+                            return bytes(
+                                await asyncio.wait_for(
+                                    self._client.read_gatt_char(char),
+                                    timeout=GATT_TIMEOUT,
+                                )
+                            )
+                        except (BleakError, TimeoutError) as exc:
+                            msg = "Failed to read characteristic"
+                            raise MarshallBleError(msg) from exc
+        msg = f"Characteristic {char_uuid} not found in service {service_uuid}"
+        raise MarshallBleError(msg)
 
     async def async_write(
         self, uuid: str, data: bytes, *, response: bool = False

@@ -21,6 +21,7 @@ class MarshallState:
     """Runtime state for Marshall speakers."""
 
     volume_step: int | None = None
+    volume_max: int = 32
     battery_level: int | None = None
     is_playing: bool | None = None
     source: str | None = None
@@ -33,9 +34,9 @@ class MarshallState:
     hardware: str | None = None
     control_raw: bytes | None = None
     eq_raw: bytes | None = None
-    eq_bands: list[int] = field(
-        default_factory=lambda: [5, 5, 5, 5, 5]
-    )  # 5 bands, default neutral (5)
+    # 5 bands (0-10, 5 is neutral). None = band not present on this device
+    # (FCCD devices report 0xFF for unused bands, e.g. Acton III is bass/treble).
+    eq_bands: list[int | None] = field(default_factory=lambda: [5, 5, 5, 5, 5])
     led_brightness: int | None = None
     unknown_notify: dict[str, bytes] = field(default_factory=dict)
 

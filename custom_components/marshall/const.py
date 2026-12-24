@@ -16,7 +16,11 @@ SERVICE_SET_DEVICE_NAME = "set_device_name"
 SERVICE_SET_EQUALISER_PROFILE = "set_equaliser_profile"
 
 FE8F_SERVICE_UUID = "FE8F"
+FCCD_SERVICE_UUID = "FCCD"
 SECONDARY_SERVICE_UUID = "8FE6819D-D5F9-49FA-90BA-4DA05A7D2725"
+
+# FCCD (Generation III) service base — characteristics end with this suffix
+FCCD_UUID_SUFFIX = "-1337-1dea-feed-c0ffee70c0de"
 
 CHAR_ALERT_LEVEL = "2A06"
 CHAR_BATTERY_LEVEL = "2A19"
@@ -25,6 +29,7 @@ CHAR_SERIAL_NUMBER = "2A25"
 CHAR_FIRMWARE_REV = "2A26"
 CHAR_HARDWARE_REV = "2A27"
 
+# FE8F (Generation II) characteristic UUIDs
 CHAR_CONTROL = "4446CF5F-12F2-4C1E-AFE1-B15797535BA8"
 CHAR_VOLUME = "44FA50B2-D0A3-472E-A939-D80CF17638BB"
 CHAR_MEDIA_INFO = "95C09F26-95A4-4597-A798-B8E408F5CA66"
@@ -32,6 +37,20 @@ CHAR_EQ = "31FBB033-1013-BD3E-A249-D856F156A319"
 CHAR_PAIRING = "4A75C20F-13BD-44A1-B39D-A70F86F607A2"
 CHAR_DEVICE_NAME = "3BA91C2E-8B08-4C27-9D4E-4936A793FCFB"
 CHAR_LED_BRIGHTNESS = "35E3B090-1D43-35AE-AF35-D254B153FC36"
+
+# FCCD (Generation III) characteristic UUIDs
+CHAR_FCCD_VOLUME = "00000007" + FCCD_UUID_SUFFIX
+CHAR_FCCD_AUDIO_CONTROL = "00000009" + FCCD_UUID_SUFFIX
+CHAR_FCCD_NOW_PLAYING = "0000000a" + FCCD_UUID_SUFFIX
+CHAR_FCCD_EQ = "0000000f" + FCCD_UUID_SUFFIX
+CHAR_FCCD_SOURCE = "0000001b" + FCCD_UUID_SUFFIX
+CHAR_FCCD_PAIRING = "00000001" + FCCD_UUID_SUFFIX
+CHAR_FCCD_RENAME = "00000003" + FCCD_UUID_SUFFIX
+CHAR_FCCD_VOLUME_LIMIT = "00000008" + FCCD_UUID_SUFFIX
+
+# FE8F features, enabled per model in model_config.py
+FEATURE_LED_BRIGHTNESS = "led_brightness"
+FEATURE_INTERACTION_SOUNDS = "interaction_sounds"
 
 NOTIFY_CHARACTERISTICS = {
     CHAR_VOLUME,
@@ -42,6 +61,11 @@ NOTIFY_CHARACTERISTICS = {
 
 VOLUME_MIN = 0
 VOLUME_MAX = 32
+# FCCD devices report their maximum volume step on CHAR_FCCD_VOLUME_LIMIT.
+FCCD_VOLUME_MAX_DEFAULT = 31
+
+# Placeholders sent when a track has no metadata
+MEDIA_NOT_PROVIDED = {"not provided", "0 not provided"}
 
 LED_BRIGHTNESS_MIN = 0
 LED_BRIGHTNESS_MAX = 35
@@ -91,6 +115,31 @@ AUDIO_SOURCE_MAPPING = {
     0x01: "Aux",
     0x04: "RCA",
 }
+
+# FCCD (Gen III) audio source values, from the Marshall app's AudioSource enum.
+# Written as a single byte to CHAR_FCCD_SOURCE.
+FCCD_AUDIO_SOURCE_COMMANDS = {
+    "Bluetooth": 0x00,
+    "Aux": 0x02,
+    "RCA": 0x03,
+}
+FCCD_AUDIO_SOURCE_MAPPING = {
+    0x00: "Bluetooth",
+    0x01: "Wi-Fi",
+    0x02: "Aux",
+    0x03: "RCA",
+    0x04: "Optical",
+    0x05: "HDMI",
+    0x06: "BLE Audio",
+    0x07: "USB-C",
+    0x08: "BLE Audio Broadcast",
+    0x09: "HDMI eARC",
+}
+# Some FCCD devices report the source in an extended format:
+# [0xFE, flags, enabled, available_sources (uint16 BE bitmask), current_source]
+FCCD_SOURCE_SCHEME2_MARKER = 0xFE
+FCCD_SOURCE_SCHEME2_MIN_LENGTH = 6
+FCCD_SOURCE_SCHEME2_INDEX = 5
 
 # Play status mapping (int to status)
 PLAY_STATUS_MAPPING = {

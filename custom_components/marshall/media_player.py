@@ -15,13 +15,12 @@ from homeassistant.components.media_player.const import (
 from .ble import MarshallBleError
 from .const import (
     CHAR_CONTROL,
-    CHAR_VOLUME,
+    CHAR_FCCD_AUDIO_CONTROL,
     CMD_NEXT,
     CMD_PAUSE,
     CMD_PLAY,
     CMD_PREVIOUS,
     LOGGER,
-    VOLUME_MAX,
 )
 from .entity import MarshallEntity
 from .model_config import get_model_features
@@ -87,7 +86,7 @@ class MarshallMediaPlayer(MarshallEntity, MediaPlayerEntity):
         step = self.coordinator.state.volume_step
         if step is None:
             return None
-        return max(0.0, min(1.0, step / VOLUME_MAX))
+        return max(0.0, min(1.0, step / self.coordinator.state.volume_max))
 
     @property
     def media_title(self) -> str | None:
@@ -117,29 +116,30 @@ class MarshallMediaPlayer(MarshallEntity, MediaPlayerEntity):
 
     async def async_media_play(self) -> None:
         """Send play command to the media player."""
-        await self._safe_write(CHAR_CONTROL, bytes([CMD_PLAY]), response=True)
+        await self._send_control(CMD_PLAY)
 
     async def async_media_pause(self) -> None:
         """Send pause command to the media player."""
-        await self._safe_write(CHAR_CONTROL, bytes([CMD_PAUSE]), response=True)
+        await self._send_control(CMD_PAUSE)
 
     async def async_media_next_track(self) -> None:
         """Send next track command to the media player."""
-        await self._safe_write(CHAR_CONTROL, bytes([CMD_NEXT]), response=True)
+        await self._send_control(CMD_NEXT)
 
     async def async_media_previous_track(self) -> None:
         """Send previous track command to the media player."""
-        await self._safe_write(CHAR_CONTROL, bytes([CMD_PREVIOUS]), response=True)
+        await self._send_control(CMD_PREVIOUS)
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set the volume level (0.0 to 1.0)."""
-        step = round(max(0.0, min(1.0, volume)) * VOLUME_MAX)
-        await self._safe_write(CHAR_VOLUME, bytes([step]), response=True)
+        volume_max = self.coordinator.state.volume_max
+        await self.coordinator.async_set_volume_step(round(volume * volume_max))
 
-    async def _safe_write(
-        self, uuid: str, data: bytes, *, response: bool = False
-    ) -> None:
+    async def _send_control(self, command: int) -> None:
+        uuid = self.coordinator._char(CHAR_CONTROL, CHAR_FCCD_AUDIO_CONTROL)  # noqa: SLF001
         try:
-            await self.coordinator.client.async_write(uuid, data, response=response)
+            await self.coordinator.client.async_write(
+                uuid, bytes([command]), response=True
+            )
         except MarshallBleError as exception:
             LOGGER.debug("BLE write failed for %s: %s", uuid, exception)
