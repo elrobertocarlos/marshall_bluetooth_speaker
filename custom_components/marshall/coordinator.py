@@ -18,9 +18,11 @@ from .const import (
     CHAR_EQ,
     CHAR_FCCD_AUDIO_CONTROL,
     CHAR_FCCD_EQ,
+    CHAR_FCCD_NIGHT_MODE,
     CHAR_FCCD_NOW_PLAYING,
     CHAR_FCCD_PAIRING,
     CHAR_FCCD_RENAME,
+    CHAR_FCCD_ROOM_PLACEMENT,
     CHAR_FCCD_SOURCE,
     CHAR_FCCD_VOLUME,
     CHAR_FCCD_VOLUME_LIMIT,
@@ -36,6 +38,7 @@ from .const import (
     EQ_BAND_COUNT,
     FCCD_AUDIO_SOURCE_COMMANDS,
     FCCD_AUDIO_SOURCE_MAPPING,
+    FCCD_FEATURE_CHARACTERISTICS,
     FCCD_SOURCE_SCHEME2_INDEX,
     FCCD_SOURCE_SCHEME2_MARKER,
     FCCD_SOURCE_SCHEME2_MIN_LENGTH,
@@ -49,6 +52,7 @@ from .const import (
     MEDIA_NOT_PROVIDED,
     NOTIFY_CHARACTERISTICS,
     PLAY_STATUS_MAPPING,
+    ROOM_PLACEMENT_OPTIONS,
     STATUS_INDEX_INTERACTION_SOUND,
     STATUS_INDEX_PLAY_STATUS,
     STATUS_INDEX_SOURCE,
@@ -85,13 +89,14 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         self._notify_started = False
         # True for Gen III (FCCD protocol), False for Gen II (FE8F)
         self._is_fccd = False
+        self._fccd_features: set[str] = set()
         self._unsub_disconnect: Callable[[], None] | None = None
         self._reconnect_handle: asyncio.TimerHandle | None = None
 
     def supports(self, feature: str) -> bool:
         """Return whether the connected speaker supports a feature."""
         if self._is_fccd:
-            return False
+            return feature in self._fccd_features
         return bool(get_model_features(self.state.model).get(feature))
 
     @property
@@ -144,13 +149,15 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
     def _notify_chars(self) -> set[str]:
         """Return characteristic UUIDs to subscribe to based on protocol."""
         if self._is_fccd:
-            return {
+            chars = {
                 CHAR_FCCD_VOLUME,
                 CHAR_FCCD_AUDIO_CONTROL,
                 CHAR_FCCD_NOW_PLAYING,
                 CHAR_FCCD_EQ,
                 CHAR_FCCD_SOURCE,
             }
+            chars.update(FCCD_FEATURE_CHARACTERISTICS[f] for f in self._fccd_features)
+            return chars
         return NOTIFY_CHARACTERISTICS
 
     async def _async_update_data(self) -> MarshallState:
@@ -180,7 +187,15 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         self._is_fccd = False
         if self.client.has_characteristic(CHAR_FCCD_VOLUME):
             self._is_fccd = True
-            LOGGER.debug("Detected FCCD protocol (Gen III)")
+            self._fccd_features = {
+                feature
+                for feature, uuid in FCCD_FEATURE_CHARACTERISTICS.items()
+                if self.client.has_characteristic(uuid)
+            }
+            LOGGER.debug(
+                "Detected FCCD protocol (Gen III+), features: %s",
+                sorted(self._fccd_features),
+            )
         else:
             LOGGER.debug("Using FE8F protocol (Gen II)")
 
@@ -220,6 +235,9 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
             source = self._decode_fccd_source(src_data)
             if source is not None:
                 self.state.source = source
+            for feature in self._fccd_features:
+                uuid = FCCD_FEATURE_CHARACTERISTICS[feature]
+                self._apply_fccd_setting(uuid, await self._safe_read(uuid))
             now_playing = await self._safe_read(CHAR_FCCD_NOW_PLAYING)
             if now_playing:
                 self._apply_media_info(now_playing)
@@ -291,6 +309,8 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
                 self._apply_control_status(data)
         elif uuid == media_uuid:
             self._apply_media_info(data)
+        elif self._is_fccd and uuid in (CHAR_FCCD_NIGHT_MODE, CHAR_FCCD_ROOM_PLACEMENT):
+            self._apply_fccd_setting(uuid, data)
         elif uuid == src_uuid and self._is_fccd:
             source = self._decode_fccd_source(data)
             if source is not None:
@@ -311,6 +331,15 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
         status = PLAY_STATUS_MAPPING.get(data[STATUS_INDEX_PLAY_STATUS])
         self.state.is_playing = status == "playing" if status else None
         self.state.interaction_sounds = bool(data[STATUS_INDEX_INTERACTION_SOUND])
+
+    def _apply_fccd_setting(self, uuid: str, data: bytes) -> None:
+        """Apply a night mode / room placement value."""
+        if not data:
+            return
+        if uuid == CHAR_FCCD_NIGHT_MODE:
+            self.state.night_mode = data[0] == 0x01
+        elif data[0] in ROOM_PLACEMENT_OPTIONS:
+            self.state.room_placement = data[0]
 
     @staticmethod
     def _decode_eq_bands(data: bytes) -> list[int | None]:
@@ -402,6 +431,33 @@ class MarshallDataUpdateCoordinator(DataUpdateCoordinator[MarshallState]):
             LOGGER.debug("Failed to set volume: %s", exception)
             return
         self.state.volume_step = step
+        self.async_set_updated_data(self.state)
+
+    async def async_set_night_mode(self, *, enabled: bool) -> None:
+        """Enable or disable night mode (FCCD)."""
+        try:
+            await self.client.async_write(
+                CHAR_FCCD_NIGHT_MODE, bytes([0x01 if enabled else 0x00]), response=True
+            )
+        except MarshallBleError as exception:
+            LOGGER.error("Failed to set night mode: %s", exception)
+            return
+        self.state.night_mode = enabled
+        self.async_set_updated_data(self.state)
+
+    async def async_set_room_placement(self, value: int) -> None:
+        """Set placement compensation (FCCD)."""
+        if value not in ROOM_PLACEMENT_OPTIONS:
+            LOGGER.warning("Invalid room placement: %s", value)
+            return
+        try:
+            await self.client.async_write(
+                CHAR_FCCD_ROOM_PLACEMENT, bytes([value]), response=True
+            )
+        except MarshallBleError as exception:
+            LOGGER.error("Failed to set room placement: %s", exception)
+            return
+        self.state.room_placement = value
         self.async_set_updated_data(self.state)
 
     async def async_set_interaction_sounds(self, *, enabled: bool) -> None:

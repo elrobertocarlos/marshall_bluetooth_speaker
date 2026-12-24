@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import EntityCategory
 
-from .const import FEATURE_INTERACTION_SOUNDS
+from .const import FEATURE_INTERACTION_SOUNDS, FEATURE_NIGHT_MODE
 from .entity import MarshallEntity
 
 if TYPE_CHECKING:
@@ -30,6 +30,11 @@ ENTITY_DESCRIPTIONS: tuple[MarshallSwitchEntityDescription, ...] = (
         translation_key=FEATURE_INTERACTION_SOUNDS,
         icon="mdi:bell-ring",
         entity_category=EntityCategory.CONFIG,
+    ),
+    MarshallSwitchEntityDescription(
+        key=FEATURE_NIGHT_MODE,
+        translation_key=FEATURE_NIGHT_MODE,
+        icon="mdi:weather-night",
     ),
 )
 
@@ -81,3 +86,5 @@ class MarshallSwitchEntity(MarshallEntity, SwitchEntity):
     async def _async_set(self, *, enabled: bool) -> None:
         if self.entity_description.key == FEATURE_INTERACTION_SOUNDS:
             await self.coordinator.async_set_interaction_sounds(enabled=enabled)
+        elif self.entity_description.key == FEATURE_NIGHT_MODE:
+            await self.coordinator.async_set_night_mode(enabled=enabled)

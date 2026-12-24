@@ -44,11 +44,25 @@
         "select": {
             "source": {
                 "name": "Source"
+            },
+            "room_placement": {
+                "name": "Placement compensation",
+                "state": {
+                    "wall": "Near a wall",
+                    "corner": "In a corner",
+                    "free_standing": "Free-standing",
+                    "edge_wall": "Near a wall, at shelf edge",
+                    "edge_corner": "In a corner, at shelf edge",
+                    "edge_free_standing": "Free-standing, at shelf edge"
+                }
             }
         },
         "switch": {
             "interaction_sounds": {
                 "name": "Interaction sounds"
+            },
+            "night_mode": {
+                "name": "Night mode"
             }
         }
     },

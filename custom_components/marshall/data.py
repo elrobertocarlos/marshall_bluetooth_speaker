@@ -27,6 +27,8 @@ class MarshallState:
     source: str | None = None
     interaction_sounds: bool | None = None
     media_info: str | None = None
+    night_mode: bool | None = None
+    room_placement: int | None = None
     device_name: str | None = None
     model: str | None = None
     serial: str | None = None

@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
+from homeassistant.const import EntityCategory
 
+from .const import FEATURE_ROOM_PLACEMENT, ROOM_PLACEMENT_OPTIONS
 from .entity import MarshallEntity
 
 if TYPE_CHECKING:
@@ -15,6 +17,10 @@ if TYPE_CHECKING:
 
     from .coordinator import MarshallDataUpdateCoordinator
     from .data import MarshallConfigEntry
+
+ROOM_PLACEMENT_VALUES = {
+    option: value for value, option in ROOM_PLACEMENT_OPTIONS.items()
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,6 +34,14 @@ SOURCE_DESCRIPTION = MarshallSelectEntityDescription(
     icon="mdi:input-source",
 )
 
+ROOM_PLACEMENT_DESCRIPTION = MarshallSelectEntityDescription(
+    key="room_placement",
+    translation_key="room_placement",
+    icon="mdi:sofa-single",
+    entity_category=EntityCategory.CONFIG,
+    options=list(ROOM_PLACEMENT_OPTIONS.values()),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,  # noqa: ARG001 Unused function argument: `hass`
@@ -37,8 +51,14 @@ async def async_setup_entry(
     """Set up select entities."""
     coordinator = entry.runtime_data.coordinator
 
+    entities: list[SelectEntity] = []
     if len(coordinator.source_options) > 1:
-        async_add_entities([MarshallSourceSelect(coordinator, SOURCE_DESCRIPTION)])
+        entities.append(MarshallSourceSelect(coordinator, SOURCE_DESCRIPTION))
+    if coordinator.supports(FEATURE_ROOM_PLACEMENT):
+        entities.append(
+            MarshallRoomPlacementSelect(coordinator, ROOM_PLACEMENT_DESCRIPTION)
+        )
+    async_add_entities(entities)
 
 
 class MarshallSelectEntity(MarshallEntity, SelectEntity):
@@ -76,3 +96,17 @@ class MarshallSourceSelect(MarshallSelectEntity):
     async def async_select_option(self, option: str) -> None:
         """Select a new source."""
         await self.coordinator.async_set_audio_source(option)
+
+
+class MarshallRoomPlacementSelect(MarshallSelectEntity):
+    """Placement compensation select (Gen III)."""
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the current placement."""
+        value = self.coordinator.state.room_placement
+        return ROOM_PLACEMENT_OPTIONS.get(value) if value is not None else None
+
+    async def async_select_option(self, option: str) -> None:
+        """Select a new placement."""
+        await self.coordinator.async_set_room_placement(ROOM_PLACEMENT_VALUES[option])

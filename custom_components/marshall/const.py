@@ -47,10 +47,32 @@ CHAR_FCCD_SOURCE = "0000001b" + FCCD_UUID_SUFFIX
 CHAR_FCCD_PAIRING = "00000001" + FCCD_UUID_SUFFIX
 CHAR_FCCD_RENAME = "00000003" + FCCD_UUID_SUFFIX
 CHAR_FCCD_VOLUME_LIMIT = "00000008" + FCCD_UUID_SUFFIX
+CHAR_FCCD_ROOM_PLACEMENT = "0000001e" + FCCD_UUID_SUFFIX
+CHAR_FCCD_NIGHT_MODE = "0000001f" + FCCD_UUID_SUFFIX
 
 # FE8F features, enabled per model in model_config.py
 FEATURE_LED_BRIGHTNESS = "led_brightness"
 FEATURE_INTERACTION_SOUNDS = "interaction_sounds"
+
+# Optional FCCD features, detected by characteristic presence at runtime
+FEATURE_ROOM_PLACEMENT = "room_placement"
+FEATURE_NIGHT_MODE = "night_mode"
+FCCD_FEATURE_CHARACTERISTICS = {
+    FEATURE_ROOM_PLACEMENT: CHAR_FCCD_ROOM_PLACEMENT,
+    FEATURE_NIGHT_MODE: CHAR_FCCD_NIGHT_MODE,
+}
+
+# Room placement ("Placement compensation" in the Marshall app).
+# Values from the app's RoomPlacement enum: CLOSE_EDGE_* means the front of
+# the speaker is flush with the edge of a table/shelf.
+ROOM_PLACEMENT_OPTIONS = {
+    0x00: "edge_wall",
+    0x01: "edge_corner",
+    0x02: "edge_free_standing",
+    0x03: "wall",
+    0x04: "corner",
+    0x05: "free_standing",
+}
 
 NOTIFY_CHARACTERISTICS = {
     CHAR_VOLUME,
